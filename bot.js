@@ -207,6 +207,74 @@ function makeBorya (cfg, version, endAt) {
       }
     }
 
+    // Своя цель: упор по XZ с контролем высоты (обычный GoalNearXZ принимает ЛЮБУЮ высоту -
+    // бот может «дойти» в подвал под точкой; GoalNear по 3D не достижим на ступенях)
+    class GoalXZNear {
+      constructor (x, y, z, range, yTol = 2.5) {
+        this.x = Math.floor(x)
+        this.y = y
+        this.z = Math.floor(z)
+        this.rangeSq = range * range
+        this.yTol = yTol
+      }
+
+      heuristic (node) {
+        const dx = this.x - node.x
+        const dz = this.z - node.z
+        const dy = this.y - node.y
+        return Math.sqrt(dx * dx + dz * dz) + Math.abs(dy) * 0.5
+      }
+
+      isEnd (node) {
+        const dx = this.x - node.x
+        const dz = this.z - node.z
+        return (dx * dx + dz * dz) <= this.rangeSq && Math.abs(node.y - this.y) <= this.yTol
+      }
+
+      hasChanged () { return false }
+
+      isValid () { return true }
+    }
+
+    // Движение к точке БЕЗ постоянных сбросов пути.
+    // ГЛАВНОЕ: пока бот идёт или прыгает - цель НЕ трогаем! Сброс цели в середине прыжка
+    // = бот никогда не залезет ни на блок, ни по ступенькам (это и ломало навигацию).
+    const nav = { key: null, goalPos: null, goalSetAt: 0, lastPos: null, stillSince: 0 }
+    function moveTo (key, target, range, driftMax = 5) {
+      const now = Date.now()
+      const drift = !nav.goalPos ? 999
+        : Math.abs(nav.goalPos.x - target.x) + Math.abs(nav.goalPos.z - target.z)
+      const keyChanged = nav.key !== key
+      if (!keyChanged && drift <= driftMax) return // цель почти та же - путь не трогаем
+
+      const pos = bot.entity.position
+      const moving = nav.lastPos && pos.distanceTo(nav.lastPos) > 0.1
+      nav.lastPos = pos.clone()
+      if (moving) {
+        nav.stillSince = 0
+      } else if (!nav.stillSince) {
+        nav.stillSince = now
+      }
+      const stillFor = nav.stillSince ? now - nav.stillSince : 0
+
+      if (!keyChanged) {
+        // бот в движении (идёт/прыгает) - не мешаем, пока цель не уехала далеко
+        if (moving && drift < 6 && now - (nav.goalSetAt || 0) < 4000) return
+        // бот стоит, но ещё НЕ дошёл до старой цели - возможно прыгает/преодолевает, ждём до 3с
+        const distToGoal = nav.goalPos
+          ? Math.hypot(pos.x - nav.goalPos.x, pos.z - nav.goalPos.z)
+          : 999
+        if (distToGoal > 1.5 && stillFor < 3000) return
+      }
+
+      nav.key = key
+      nav.goalPos = { x: target.x, y: target.y, z: target.z }
+      nav.goalSetAt = now
+      try {
+        bot.pathfinder.setGoal(new GoalXZNear(target.x, target.y, target.z, range), false)
+      } catch (e) { /* не готов */ }
+    }
+
     const followLoop = setInterval(() => {
       if (Date.now() > endAt) return
       if (!bot.entity || state.busy) return
@@ -216,9 +284,18 @@ function makeBorya (cfg, version, endAt) {
       const d = bot.entity.position.distanceTo(te.position)
       if (d > cfg.follow.distance + 0.6) {
         bot.pathfinder.movements.canDig = false // не рвать землю при ходьбе
-        safeGoto(new goals.GoalNear(te.position.x, te.position.y, te.position.z, cfg.follow.distance), 12000)
+        moveTo('follow', te.position, cfg.follow.distance)
+      } else {
+        setGoalKey('idle')
       }
     }, 1400)
+
+    function setGoalKey (key) {
+      if (nav.key === key) return
+      nav.key = key
+      nav.goalPos = null
+      try { bot.pathfinder.setGoal(null) } catch (e) {}
+    }
 
     // ---------- броня: надеть лучшую что есть ----------
     async function autoEquipBest () {
@@ -276,7 +353,7 @@ function makeBorya (cfg, version, endAt) {
       }
       // подойти ближе если далеко
       if (d > 3 && !state.busy) {
-        safeGoto(new goals.GoalNear(target.position.x, target.position.y, target.position.z, 2), 4000)
+        moveTo('fight', target.position, 2)
       }
     }, 450)
 
@@ -285,12 +362,22 @@ function makeBorya (cfg, version, endAt) {
       installDigPatch()
       bot.pathfinder.movements.canDig = true // при добыче копать можно
       const label = KIND_LABEL[kind] || kind
+
+      // камень без кирки НЕ падает - лучше сразу честно сказать, чем зависнуть
+      const hasPickaxe = bot.inventory.items().some((i) => i.name.includes('pickaxe'))
+      if (kind === 'stone' && !hasPickaxe) {
+        catSay(`Мурр, для камня мне нужна кирка! Без неё камень не падает... Дай кирку, я всё накопаю!`)
+        return
+      }
+
       state.busy = true
       state.mineStop = false
       catSay(`Мяу! Копаю ${label}, цель ${need} шт. Не мешайте, я работаю!`)
       const matcher = matcherFor(kind)
+      const mineDeadline = Date.now() + 180000 // максимум 3 минуты на запрос
       let done = 0
-      while (!state.mineStop && done < need && bot.entity && Date.now() < endAt) {
+      let fails = 0
+      while (!state.mineStop && done < need && bot.entity && Date.now() < endAt && Date.now() < mineDeadline) {
         const positions = bot.findBlocks({ matching: matcher, maxDistance: cfg.mine.searchDistance, count: 8 })
         if (!positions || positions.length === 0) {
           catSay(`Мурр, не вижу ${label} рядом... Отведи меня туда, где есть!`)
@@ -304,35 +391,44 @@ function makeBorya (cfg, version, endAt) {
           try {
             await Promise.race([
               new Promise((resolve, reject) => bot.tool.equipForBlock(block, {}, (err) => err ? reject(err) : resolve())),
-              sleep(10000)
+              sleep(8000)
             ])
           } catch (e) { /* без инструмента тоже попробуем */ }
           try {
             await Promise.race([
               bot.collectBlock.collect(block, { ignoreNoPath: true }),
-              sleep(45000)
+              sleep(25000) // не зависаем на одном блоке
             ])
             progress = true
+            fails = 0
             done++
             if (done % 12 === 0) catSay(`${label}: уже ${done} из ${need}! *пыхтит*`)
           } catch (e) {
+            fails++
             console.log(`[${cfg.name}] не смог сломать ${block.name}: ${e.message}`)
+            if (fails >= 3) break // что-то мешает - не крутимся вечно
           }
         }
-        if (!progress) break
+        if (!progress || fails >= 3) break
       }
       state.busy = false
       await autoEquipBest()
-      catSay(`Готово-о! Добыл ${done} шт (${label}). Скажи "дай" - высыплю добычу к тебе лапками!`)
+      if (done === 0) {
+        catSay(`Мурр, что-то мне мешает... Я застрял! Помоги мне, хозяин! *жалобно мяукает*`)
+      } else {
+        catSay(`Готово-о! Добыл ${done} шт (${label}). Скажи "дай" - высыплю добычу к тебе лапками!`)
+      }
     }
 
     // ---------- отдать ресы ----------
     async function deliver (toNick) {
+      state.busy = true // follow не мешает
       try {
         const player = findPlayer(toNick)
         const pe = player && player.entity ? player.entity : null
         if (!pe || !pe.position) {
           catSay(`Мурр, не вижу тебя... Подойди ко мне!`)
+          state.busy = false
           return
         }
         await safeGoto(new goals.GoalNear(pe.position.x, pe.position.y, pe.position.z, 2), 15000)
@@ -348,6 +444,7 @@ function makeBorya (cfg, version, endAt) {
       } catch (e) {
         catSay('Мяу, не смог подойти... Попробуй ещё раз!')
       }
+      state.busy = false
     }
 
     // ---------- инвентарь ----------
