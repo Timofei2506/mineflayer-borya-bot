@@ -1,0 +1,527 @@
+'use strict'
+
+// Боря (xiaomihai) - кот-помощник. Милый и забавный!
+// - следует за хозяином; Рэгзэн может забрать его "за мной" - но кот СПРАШИВАЕТ разрешения у хозяина
+// - добывает ресы по просьбе: "боря, добудь дерево" -> "сколько?" -> столько (максимум 2 стака)
+// - защищается, сам надевает лучшую броню, отдаёт ресы, рассказывает что у него есть
+
+const mineflayer = require('mineflayer')
+const { pathfinder, Movements, goals } = require('mineflayer-pathfinder')
+const toolPlugin = require('mineflayer-tool').plugin
+const collectBlockPlugin = require('mineflayer-collectblock').plugin
+
+const STONE_SET = new Set(['stone', 'deepslate', 'granite', 'diorite', 'andesite', 'tuff', 'cobblestone', 'cobbled_deepslate'])
+const DIRT_SET = new Set(['dirt', 'coarse_dirt', 'rooted_dirt', 'podzol', 'mycelium', 'grass_block', 'mud'])
+const SAND_SET = new Set(['sand', 'red_sand', 'gravel', 'sandstone', 'red_sandstone'])
+const KIND_LABEL = { wood: 'дерево', stone: 'камень', dirt: 'землю', sand: 'песок' }
+
+const HOSTILES = new Set([
+  'zombie', 'skeleton', 'spider', 'creeper', 'enderman', 'witch', 'drowned', 'pillager',
+  'vindicator', 'phantom', 'slime', 'cave_spider', 'husk', 'stray', 'zombie_villager',
+  'silverfish', 'blaze', 'ghast', 'hoglin', 'piglin', 'piglin_brute', 'zombified_piglin',
+  'wither_skeleton', 'guardian', 'evoker', 'ravager', 'breeze', 'bogged', 'warden'
+])
+
+const RU_ITEMS = {
+  oak_log: 'дуб', spruce_log: 'ель', birch_log: 'берёза', jungle_log: 'акация-джунгли',
+  acacia_log: 'акация', dark_oak_log: 'тёмный дуб', mangrove_log: 'мангровое дерево',
+  cherry_log: 'сакура', pale_oak_log: 'бледный дуб', log: 'брёвна', wood: 'дерево',
+  cobblestone: 'булыжник', stone: 'камень', deepslate: 'глубинный сланец', cobbled_deepslate: 'булыжник из глубинного сланца',
+  dirt: 'земля', grass_block: 'дерн', sand: 'песок', red_sand: 'красный песок', gravel: 'гравий',
+  coal: 'уголь', raw_iron: 'сырое железо', raw_gold: 'сырое золото', raw_copper: 'сырая медь',
+  iron_ingot: 'железо', gold_ingot: 'золото', copper_ingot: 'медь', diamond: 'алмаз', emerald: 'изумруд',
+  stick: 'палки', apple: 'яблоко', bread: 'хлеб', torch: 'факел', coal_ore: 'угольная руда',
+  iron_ore: 'железная руда', gold_ore: 'золотая руда', diamond_ore: 'алмазная руда',
+  rotten_flesh: 'гнилая плоть', bone: 'кости', string: 'нити', gunpowder: 'порох',
+  arrow: 'стрелы', feather: 'перья', leather: 'кожа', wheat: 'пшеница', carrot: 'морковь',
+  potato: 'картофель', egg: 'яйцо', flint: 'кремень', clay_ball: 'комок глины'
+}
+
+function ruName (name, count) {
+  const base = RU_ITEMS[name] || name.replace(/_/g, ' ')
+  return count > 1 ? `${base} (${count})` : base
+}
+
+function matcherFor (kind) {
+  if (kind === 'wood') return (b) => b && (b.name.endsWith('_log') || b.name.endsWith('_wood') || b.name.endsWith('_stem') || b.name.endsWith('_hyphae'))
+  if (kind === 'stone') return (b) => b && STONE_SET.has(b.name)
+  if (kind === 'dirt') return (b) => b && DIRT_SET.has(b.name)
+  if (kind === 'sand') return (b) => b && SAND_SET.has(b.name)
+  return (b) => b && b.name.includes(kind)
+}
+
+function kindFromWord (w) {
+  const s = (w || '').replace(/[^a-zа-яё_]/gi, '').toLowerCase()
+  if (/дерев|дров|брев|лог/.test(s)) return 'wood'
+  if (/камн|каме/.test(s)) return 'stone'
+  if (/земл|грунт/.test(s)) return 'dirt'
+  if (/песок|песч|гравий/.test(s)) return 'sand'
+  return s || 'stone'
+}
+
+function parseCount (msg, max) {
+  let m = msg.match(/(\d+)\s*стак/)
+  let n = m ? parseInt(m[1], 10) * 64 : (msg.match(/(\d+)/) ? parseInt(msg.match(/(\d+)/)[1], 10) : null)
+  if (n === null) return null
+  return Math.max(1, Math.min(max, n))
+}
+
+function keepItem (name) {
+  return name.includes('pickaxe') || name.includes('axe') || name.includes('shovel') ||
+    name.includes('sword') || name.includes('totem') ||
+    name.includes('helmet') || name.includes('chestplate') || name.includes('leggings') || name.includes('boots')
+}
+
+const ARMOR_TIER = { netherite: 6, diamond: 5, iron: 4, chain: 3, golden: 2, gold: 2, leather: 1, turtle: 4 }
+const ARMOR_SLOT = { helmet: 'head', chestplate: 'torso', leggings: 'legs', boots: 'feet' }
+
+function armorScore (item) {
+  for (const [tier, val] of Object.entries(ARMOR_TIER)) {
+    if (item.name.includes(tier)) return val * 10
+  }
+  return 1
+}
+
+function sleep (ms) { return new Promise((r) => setTimeout(r, ms)) }
+
+function makeBorya (cfg, version, endAt) {
+  function spawnBot () {
+    if (Date.now() > endAt) return
+
+    const bot = mineflayer.createBot({
+      host: cfg.host,
+      port: cfg.port,
+      username: cfg.name,
+      version,
+      auth: 'offline',
+      hideErrors: true
+    })
+
+    // ===== Совместимость с современными серверами (1.20.3+ / 26.x) =====
+    try {
+      bot._client.removeAllListeners('add_resource_pack')
+      bot._client.removeAllListeners('resource_pack_send')
+      const answerPack = (data) => {
+        try {
+          const uuid = data && data.uuid
+          if (uuid !== undefined && uuid !== null) {
+            bot._client.write('resource_pack_receive', { uuid, result: 0 })
+            bot._client.write('resource_pack_receive', { uuid, result: 3 })
+          } else {
+            bot._client.write('resource_pack_receive', { result: 0 })
+            bot._client.write('resource_pack_receive', { result: 3 })
+          }
+        } catch (e) { /* не смог ответить */ }
+      }
+      bot._client.on('add_resource_pack', answerPack)
+      bot._client.on('resource_pack_send', answerPack)
+      bot._client.on('keep_alive', (data) => {
+        if (bot._client.state === 'configuration') {
+          try { bot._client.write('keep_alive', data) } catch (e) {}
+        }
+      })
+      bot._client.on('code_of_conduct', () => {
+        try { bot._client.write('accept_code_of_conduct', {}) } catch (e) {}
+      })
+      bot._client.on('ping', (data) => {
+        if (bot._client.state === 'configuration') {
+          try { bot._client.write('pong', { id: data.id }) } catch (e) {}
+        }
+      })
+    } catch (e) { /* старые версии протокола */ }
+
+    bot.loadPlugin(pathfinder)
+    bot.loadPlugin(toolPlugin)
+    bot.loadPlugin(collectBlockPlugin)
+
+    // Костыль: на 1.21.5+ item.enchants возвращает объект, а mineflayer при копании ждёт массив
+    function normalizeEnchants (item) {
+      try {
+        const raw = (item.componentMap && item.componentMap.has('enchantments'))
+          ? item.componentMap.get('enchantments').data
+          : item.enchants
+        if (Array.isArray(raw)) return raw
+        if (raw && typeof raw === 'object') {
+          const levels = raw.levels || raw
+          return Object.entries(levels).map(([name, lvl]) => ({ name: String(name).replace('minecraft:', ''), lvl }))
+        }
+      } catch (e) { /* не разобрали */ }
+      return []
+    }
+    function installDigPatch () {
+      if (bot.__enchPatch || typeof bot.dig !== 'function') return
+      bot.__enchPatch = true
+      const origDig = bot.dig.bind(bot)
+      bot.dig = function (block, ...rest) {
+        try {
+          for (const item of Object.values(bot.inventory.slots)) {
+            if (item && !Array.isArray(item.enchants)) {
+              Object.defineProperty(item, 'enchants', {
+                value: normalizeEnchants(item),
+                writable: true,
+                configurable: true
+              })
+            }
+          }
+        } catch (e) { /* не смог нормализовать */ }
+        return origDig(block, ...rest)
+      }
+    }
+
+    // ---------- состояние ----------
+    const state = {
+      follow: 'owner',          // 'owner' | 'friend' | null
+      busy: false,              // идёт добыча
+      mineStop: false,
+      pendingMine: null,        // { kind, asker, until }
+      pendingPermit: null,      // { until }
+      lastAttack: 0
+    }
+
+    const catSay = (msg) => { try { bot.chat(`[Боря] ${msg}`) } catch (e) {} }
+    const MEOWS = [
+      'Мяу~ Кто-то сказал "рыба"?.. Нет? Ладно.',
+      '*потягивается* Мурр...',
+      '*чистит лапку* Мяу-мяу.',
+      '*смотрит в окно* ...мяу.',
+      'Мррр, а где мои мышки?',
+      '*шевелит ушами* Мяу?'
+    ]
+
+    // ---------- поиск владельца/друга ----------
+    function findPlayer (nick) {
+      return Object.values(bot.players || {}).find(
+        (p) => p && p.username && p.username.toLowerCase() === nick.toLowerCase()
+      )
+    }
+
+    // ---------- передвижение ----------
+    async function safeGoto (goal, timeoutMs) {
+      let timer
+      const timeout = new Promise((resolve) => { timer = setTimeout(resolve, timeoutMs) })
+      try {
+        await Promise.race([bot.pathfinder.goto(goal).catch(() => {}), timeout])
+      } finally {
+        clearTimeout(timer)
+        try { bot.pathfinder.setGoal(null) } catch (e) {}
+      }
+    }
+
+    const followLoop = setInterval(() => {
+      if (Date.now() > endAt) return
+      if (!bot.entity || state.busy) return
+      const target = state.follow === 'friend' ? findPlayer(cfg.friend) : findPlayer(cfg.owner)
+      const te = target && target.entity ? target.entity : null
+      if (!te || !te.position) return
+      const d = bot.entity.position.distanceTo(te.position)
+      if (d > cfg.follow.distance + 0.6) {
+        bot.pathfinder.movements.canDig = false // не рвать землю при ходьбе
+        safeGoto(new goals.GoalNear(te.position.x, te.position.y, te.position.z, cfg.follow.distance), 12000)
+      }
+    }, 1400)
+
+    // ---------- броня: надеть лучшую что есть ----------
+    async function autoEquipBest () {
+      try {
+        const items = bot.inventory.items()
+        for (const [key, slot] of Object.entries(ARMOR_SLOT)) {
+          const candidates = items.filter((i) => i.name.includes(key) && Object.keys(ARMOR_TIER).some((t) => i.name.includes(t)))
+          if (candidates.length === 0) continue
+          const worn = bot.inventory.slots[bot.getEquipmentDestSlot(slot)]
+          const best = candidates.reduce((a, b) => armorScore(b) > armorScore(a) ? b : a)
+          if (!worn || armorScore(best) > armorScore(worn)) {
+            try {
+              await bot.equip(best, slot)
+              catSay(`Мяу! Надел ${ruName(best.name, 1)} - теперь я стильный кот!`)
+            } catch (e) { /* не тот слот */ }
+          }
+        }
+      } catch (e) { /* не смог */ }
+    }
+
+    // ---------- самозащита ----------
+    function nearestHostile (range) {
+      let best = null
+      let bestD = range
+      for (const e of Object.values(bot.entities)) {
+        if (!e || !e.position || e === bot.entity) continue
+        const isMobHostile = e.kind === 'Hostile mobs' || HOSTILES.has(e.name)
+        const isAttacker = e.username && !cfg.FRIENDLY.has(e.username.toLowerCase()) && e.health !== undefined && false
+        if (!isMobHostile && !isAttacker) continue
+        const d = bot.entity.position.distanceTo(e.position)
+        if (d < bestD) { bestD = d; best = e }
+      }
+      return best
+    }
+
+    const combatLoop = setInterval(() => {
+      if (!bot.entity || Date.now() > endAt) return
+      const target = nearestHostile(4.5)
+      if (!target) return
+      const d = bot.entity.position.distanceTo(target.position)
+      const now = Date.now()
+      if (d <= 4.2 && now - state.lastAttack > 900) {
+        state.lastAttack = now
+        // достать лучшее оружие
+        const items = bot.inventory.items()
+        const sword = items.find((i) => i.name.includes('sword'))
+        const axe = items.find((i) => i.name.includes('axe'))
+        const weapon = sword || axe
+        if (weapon && (!bot.heldItem || !bot.heldItem.name.includes('sword')) && (!bot.heldItem || !bot.heldItem.name.includes('axe'))) {
+          bot.equip(weapon, 'hand').catch(() => {})
+        }
+        try {
+          bot.attack(target)
+        } catch (e) { /* не достал */ }
+      }
+      // подойти ближе если далеко
+      if (d > 3 && !state.busy) {
+        safeGoto(new goals.GoalNear(target.position.x, target.position.y, target.position.z, 2), 4000)
+      }
+    }, 450)
+
+    // ---------- добыча ----------
+    async function mineBatch (kind, need) {
+      installDigPatch()
+      bot.pathfinder.movements.canDig = true // при добыче копать можно
+      const label = KIND_LABEL[kind] || kind
+      state.busy = true
+      state.mineStop = false
+      catSay(`Мяу! Копаю ${label}, цель ${need} шт. Не мешайте, я работаю!`)
+      const matcher = matcherFor(kind)
+      let done = 0
+      while (!state.mineStop && done < need && bot.entity && Date.now() < endAt) {
+        const positions = bot.findBlocks({ matching: matcher, maxDistance: cfg.mine.searchDistance, count: 8 })
+        if (!positions || positions.length === 0) {
+          catSay(`Мурр, не вижу ${label} рядом... Отведи меня туда, где есть!`)
+          break
+        }
+        let progress = false
+        for (const pos of positions) {
+          if (state.mineStop || done >= need) break
+          const block = bot.blockAt(pos)
+          if (!block || !matcher(block)) continue
+          try {
+            await Promise.race([
+              new Promise((resolve, reject) => bot.tool.equipForBlock(block, {}, (err) => err ? reject(err) : resolve())),
+              sleep(10000)
+            ])
+          } catch (e) { /* без инструмента тоже попробуем */ }
+          try {
+            await Promise.race([
+              bot.collectBlock.collect(block, { ignoreNoPath: true }),
+              sleep(45000)
+            ])
+            progress = true
+            done++
+            if (done % 12 === 0) catSay(`${label}: уже ${done} из ${need}! *пыхтит*`)
+          } catch (e) {
+            console.log(`[${cfg.name}] не смог сломать ${block.name}: ${e.message}`)
+          }
+        }
+        if (!progress) break
+      }
+      state.busy = false
+      await autoEquipBest()
+      catSay(`Готово-о! Добыл ${done} шт (${label}). Скажи "дай" - высыплю добычу к тебе лапками!`)
+    }
+
+    // ---------- отдать ресы ----------
+    async function deliver (toNick) {
+      try {
+        const player = findPlayer(toNick)
+        const pe = player && player.entity ? player.entity : null
+        if (!pe || !pe.position) {
+          catSay(`Мурр, не вижу тебя... Подойди ко мне!`)
+          return
+        }
+        await safeGoto(new goals.GoalNear(pe.position.x, pe.position.y, pe.position.z, 2), 15000)
+        let dropped = 0
+        for (const item of bot.inventory.items()) {
+          if (keepItem(item.name)) continue
+          try {
+            await bot.tossStack(item)
+            dropped++
+          } catch (e) { /* не вышло */ }
+        }
+        catSay(`Мяу! Высыпал ${dropped} стак(ов) к твоим ногам. Держи, хозяин ресов!`)
+      } catch (e) {
+        catSay('Мяу, не смог подойти... Попробуй ещё раз!')
+      }
+    }
+
+    // ---------- инвентарь ----------
+    function inventoryReport () {
+      const items = bot.inventory.items()
+      const counts = {}
+      for (const i of items) {
+        counts[i.name] = (counts[i.name] || 0) + i.count
+      }
+      const entries = Object.entries(counts)
+      if (entries.length === 0) {
+        catSay('Мяу! У меня пусто... Я ещё ничего не добыл!')
+        return
+      }
+      const parts = entries.slice(0, 8).map(([name, cnt]) => ruName(name, cnt))
+      const more = entries.length > 8 ? ` ...и ещё ${entries.length - 8} видов` : ''
+      catSay(`Мяу, вот что у меня есть: ${parts.join(', ')}${more}`)
+    }
+
+    // ---------- события ----------
+    bot.once('spawn', () => {
+      console.log(`[${cfg.name}] Боря вошёл в игру! Мяу!`)
+      const movements = new Movements(bot)
+      movements.canDig = true
+      movements.allow1by1towers = false
+      movements.allowFreeMotion = false
+      bot.pathfinder.setMovements(movements)
+      if (bot.collectBlock) bot.collectBlock.movements = movements
+      installDigPatch()
+      setTimeout(() => {
+        autoEquipBest()
+        catSay(`Мяу-мяу! Я Боря, кот-помощник! Готов служить, хозяин! *мурлычет*`)
+      }, 2500)
+    })
+
+    bot.on('kicked', (reason) => console.log(`[${cfg.name}] кикнут: ${JSON.stringify(reason).slice(0, 120)}`))
+    bot.on('error', (err) => console.log(`[${cfg.name}] ошибка: ${err.message}`))
+    bot.on('end', (reason) => {
+      console.log(`[${cfg.name}] отключился (${reason || 'end'})`)
+      if (Date.now() < endAt) {
+        const wait = 15000 + Math.floor(Math.random() * 15000)
+        console.log(`[${cfg.name}] переподключение через ${Math.round(wait / 1000)} сек...`)
+        setTimeout(spawnBot, wait)
+      }
+    })
+
+    // болтливый кот
+    setInterval(() => {
+      if (!bot.entity || Date.now() > endAt || state.busy) return
+      if (Math.random() < 0.3) catSay(MEOWS[Math.floor(Math.random() * MEOWS.length)])
+    }, 12 * 60 * 1000)
+
+    // ---------- команды ----------
+    bot.on('chat', (username, message) => {
+      const from = (username || '').toLowerCase()
+      if (from === (cfg.name || '').toLowerCase()) return // свои сообщения не слушаем!
+      const isOwner = from === cfg.owner.toLowerCase()
+      const isFriend = from === cfg.friend.toLowerCase()
+      const isKnown = isOwner || isFriend || cfg.known.some((n) => n.toLowerCase() === from)
+      const msg = message.toLowerCase().trim()
+
+      // 1) хозяин отвечает на разрешение
+      if (state.pendingPermit && isOwner && Date.now() < state.pendingPermit.until) {
+        if (/(можно|да|пусть|ага|угу|конечно)/u.test(msg)) {
+          state.pendingPermit = null
+          state.follow = 'friend'
+          catSay(`Мяу-мяу! Хозяин разрешил! Иду за Рэгзэном! *прыгает*`)
+          return
+        }
+        if (/(нельзя|нет|не\s+надо|не\s+пойдёшь)/u.test(msg)) {
+          state.pendingPermit = null
+          catSay(`Мурр... Хозяин не разрешил. Сорри, Рэгзэн, я остаюсь!`)
+          return
+        }
+      }
+
+      // 2) ответ на "сколько добыть?"
+      if (state.pendingMine && from === state.pendingMine.asker && Date.now() < state.pendingMine.until && /\d/.test(msg)) {
+        const n = parseCount(msg, cfg.mine.maxTotal)
+        const kind = state.pendingMine.kind
+        state.pendingMine = null
+        if (n) mineBatch(kind, n).catch((e) => console.log(`[${cfg.name}] ошибка добычи: ${e.message}`))
+        return
+      }
+
+      // 3) хозяин зовёт - идти к нему (всегда!)
+      if (isOwner && /(ко\s+мне|вернись|стой\s+со\s+мной|подойди|иди\s+сюда)/u.test(msg)) {
+        state.follow = 'owner'
+        state.mineStop = true
+        catSay(`Мяу! Иду к хозяину!`)
+        return
+      }
+
+      // 4) Рэгзэн отпускает кота
+      if (isFriend && /(вернись\s+к\s+хозяину|свободен|отпускай|гуляй\s+сам|возвращайся)/u.test(msg)) {
+        state.follow = 'owner'
+        state.mineStop = true
+        catSay(`Мяу! Возвращаюсь к хозяину!`)
+        return
+      }
+
+      // 5) "за мной"
+      if (/(за\s+мной|иди\s+за\s+мной|следуй\s+за\s+мной|пойдём\s+со\s+мной|за\s+мной)/u.test(msg)) {
+        if (isOwner) {
+          state.follow = 'owner'
+          state.mineStop = true
+          catSay(`Мяу! Иду за хозяином! *хвост трубой*`)
+          return
+        }
+        if (isFriend) {
+          state.pendingPermit = { until: Date.now() + 60000 }
+          catSay(`Мурр-мурр, хозяиин! Рэгзэн зовёт меня погулять. Можно мне к нему? Напиши "можно" или "нельзя"!`)
+          return
+        }
+      }
+
+      // 6) стоп
+      if (/(хватит|стоп|стой|закончил|прекрати|перестань|отбой)/u.test(msg)) {
+        state.mineStop = true
+        state.pendingMine = null
+        state.pendingPermit = null
+        catSay(`Мяу, понял! Прекращаю!`)
+        return
+      }
+
+      // 7) дай ресы
+      if (isKnown && (/(^|\s)(дай|принеси|отдай|сюда|брось)(\s|$)/u.test(msg) || /подойди\s+ко\s+мне/.test(msg))) {
+        deliver(username)
+        return
+      }
+
+      // 8) что у тебя есть
+      if (isKnown && /(что\s+у\s+тебя\s+есть|инвентарь|что\s+есть|покажи|что\s+несёшь|что\s+у\s+тебя)/u.test(msg)) {
+        inventoryReport()
+        return
+      }
+
+      // 9) добыча: "боря, добудь дерево [N]"
+      const mineMatch = msg.match(/(?:добудь|накопай|наруби|сруби|надуби|достань|копай)\s+([а-яёa-z_]+)/u)
+      if (mineMatch && isKnown) {
+        const kind = kindFromWord(mineMatch[1])
+        const n = parseCount(msg, cfg.mine.maxTotal)
+        if (n) {
+          mineBatch(kind, n).catch((e) => console.log(`[${cfg.name}] ошибка добычи: ${e.message}`))
+        } else {
+          state.pendingMine = { kind, asker: from, until: Date.now() + 60000 }
+          const label = KIND_LABEL[kind] || kind
+          catSay(`Мяу! Сколько ${label} добыть? Напиши число (максимум ${cfg.mine.maxTotal} - это 2 стака!)`)
+        }
+        return
+      }
+
+      // 10) приветствие (любому!)
+      if (/(привет|здравствуй|здоров|хай|мяу|котик|боря|боренька|борька)/u.test(msg) && !mineMatch) {
+        const replies = [
+          'Мяу-мяу! *трётся о ногу*',
+          'Мурр! Приветик! *мурлычет*',
+          '*выгибает спину* Мяу!',
+          'Привет-привет! Есть рыбка? Нет? Ну ладно, мяу...',
+          '*играет с лапкой* Мяу-мяу!'
+        ]
+        const reply = replies[Math.floor(Math.random() * replies.length)]
+        catSay(`${reply} ${isOwner ? 'Хозяин, это ты! *машет хвостом*' : ''}`)
+        return
+      }
+
+      // 11) незнакомец просит что-то
+      if (!isKnown && /(добудь|дай|принеси|помоги)/u.test(msg)) {
+        catSay(`Мурр, я тебя не знаю... Спроси хозяина! *подозрительно щурится*`)
+      }
+    })
+  }
+
+  spawnBot()
+}
+
+module.exports = { makeBorya }

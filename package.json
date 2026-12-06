@@ -1,0 +1,15 @@
+{
+  "name": "mineflayer-borya-bot",
+  "version": "1.0.0",
+  "description": "Боря (xiaomihai) - кот-помощник для myserverr.aternos.me",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "mineflayer": "^4.39.0",
+    "mineflayer-collectblock": "^1.6.0",
+    "mineflayer-pathfinder": "^2.4.5",
+    "mineflayer-tool": "^1.1.0"
+  }
+}

@@ -1,0 +1,33 @@
+// Боря (xiaomihai) - кот-помощник для сервера кента
+
+const host = process.env.MC_HOST || 'myserverr.aternos.me'
+const port = parseInt(process.env.MC_PORT || '13302', 10)
+
+const OWNER = 'EHOT_EHOTbI4'        // Тимофей - хозяин Бори
+const FRIEND = 'EHOTbI4_03rus'      // Рэгзэн - может забрать кота с разрешения хозяина
+const KNOWN = ['danilka']           // Danilka - свой, может просить ресы/добычу
+
+const FRIENDLY = new Set([OWNER.toLowerCase(), FRIEND.toLowerCase(), ...KNOWN.map(n => n.toLowerCase())])
+
+module.exports = {
+  name: 'xiaomihai',
+  host,
+  port,
+  owner: OWNER,           // хозяин - кот привязан к нему
+  friend: FRIEND,         // Рэгзэн - только с разрешения хозяина
+  friendName: 'Рэгзэн',
+  known: KNOWN,           // Danilka и другие свои
+  FRIENDLY,               // никого из них не атаковать
+
+  runMinutes: parseInt(process.env.RUN_MINUTES || '240', 10),
+
+  mine: {
+    searchDistance: 40,
+    defaultCount: 32,     // если не сказали сколько - спросит
+    maxTotal: 128         // максимум 2 стака
+  },
+
+  follow: {
+    distance: 2.2
+  }
+}
