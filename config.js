@@ -22,7 +22,8 @@ module.exports = {
   runMinutes: parseInt(process.env.RUN_MINUTES || '240', 10),
 
   mine: {
-    searchDistance: 40,
+    searchDistance: 24,   // недалеко - не убегать в пещеры
+    yBand: 5,             // добывать только рядом по высоте (не нырять вниз)
     defaultCount: 32,     // если не сказали сколько - спросит
     maxTotal: 128         // максимум 2 стака
   },

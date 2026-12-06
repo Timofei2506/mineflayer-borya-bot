@@ -84,6 +84,21 @@ function armorScore (item) {
 
 function sleep (ms) { return new Promise((r) => setTimeout(r, ms)) }
 
+// Правильный таймаут: НЕ засчитывать своё ожидание как успех, гасить поздние отказы,
+// и по таймауту отменять зависшую задачу
+function withTimeout (p, ms, onTimeout) {
+  p.catch(() => {}) // поздний отказ не должен ронять процесс
+  return Promise.race([
+    p.then(() => 'ok'),
+    sleep(ms).then(() => 'timeout')
+  ]).then((r) => {
+    if (r !== 'ok') {
+      try { if (onTimeout) onTimeout() } catch (e) {}
+      throw new Error(`timeout ${ms}ms`)
+    }
+  })
+}
+
 function makeBorya (cfg, version, endAt) {
   function spawnBot () {
     if (Date.now() > endAt) return
@@ -275,19 +290,45 @@ function makeBorya (cfg, version, endAt) {
       } catch (e) { /* не готов */ }
     }
 
+    let followStillSince = 0
+    let followLastPos = null
+    let stuckAlertAt = 0
     const followLoop = setInterval(() => {
       if (Date.now() > endAt) return
       if (!bot.entity || state.busy) return
       const target = state.follow === 'friend' ? findPlayer(cfg.friend) : findPlayer(cfg.owner)
       const te = target && target.entity ? target.entity : null
       if (!te || !te.position) return
-      const d = bot.entity.position.distanceTo(te.position)
+      const pos = bot.entity.position
+      const d = pos.distanceTo(te.position)
       if (d > cfg.follow.distance + 0.6) {
         bot.pathfinder.movements.canDig = false // не рвать землю при ходьбе
         moveTo('follow', te.position, cfg.follow.distance)
+        // анти-зависание: долго стоим на месте - прыгаем и перестраиваем путь
+        const moving = followLastPos && pos.distanceTo(followLastPos) > 0.1
+        if (moving) {
+          followStillSince = 0
+        } else if (!followStillSince) {
+          followStillSince = Date.now()
+        }
+        const stillFor = followStillSince ? Date.now() - followStillSince : 0
+        if (stillFor > 6000) {
+          followStillSince = Date.now()
+          nav.key = null // заставить перестроить путь
+          try {
+            bot.setControlState('jump', true)
+            setTimeout(() => { try { bot.setControlState('jump', false) } catch (e) {} }, 350)
+          } catch (e) { /* не смог прыгнуть */ }
+        }
+        if (stillFor > 25000 && Date.now() - stuckAlertAt > 60000) {
+          stuckAlertAt = Date.now()
+          catSay(`Мурр, я застрял и не могу дойти! Помоги мне, хозяин! *жалобно мяукает*`)
+        }
       } else {
+        followStillSince = 0
         setGoalKey('idle')
       }
+      followLastPos = pos.clone()
     }, 1400)
 
     function setGoalKey (key) {
@@ -372,15 +413,32 @@ function makeBorya (cfg, version, endAt) {
 
       state.busy = true
       state.mineStop = false
+      const startY = bot.entity ? bot.entity.position.y : 0
       catSay(`Мяу! Копаю ${label}, цель ${need} шт. Не мешайте, я работаю!`)
       const matcher = matcherFor(kind)
-      const mineDeadline = Date.now() + 180000 // максимум 3 минуты на запрос
+      const mineDeadline = Date.now() + 90000 // максимум полторы минуты на запрос
       let done = 0
       let fails = 0
       while (!state.mineStop && done < need && bot.entity && Date.now() < endAt && Date.now() < mineDeadline) {
-        const positions = bot.findBlocks({ matching: matcher, maxDistance: cfg.mine.searchDistance, count: 8 })
-        if (!positions || positions.length === 0) {
-          catSay(`Мурр, не вижу ${label} рядом... Отведи меня туда, где есть!`)
+        // упал в яму/пещеру - прекращаем, чтобы не копать себе глубже
+        if (bot.entity.position.y < startY - 4) {
+          catSay(`Ой-ой, я упал вниз! Вылезаю обратно... *тревожно мяукает*`)
+          moveTo('climb-out', { x: bot.entity.position.x, y: startY, z: bot.entity.position.z }, 1.5)
+          await sleep(6000)
+          if (bot.entity.position.y < startY - 3) {
+            catSay(`Мурр, сам не вылезу! Помоги мне, хозяин!`)
+            break
+          }
+        }
+        // ищем ближайшие блоки РЯДОМ и на нашем уровне - не уходим в пещеры
+        const botPos = bot.entity.position
+        const all = bot.findBlocks({ matching: matcher, maxDistance: cfg.mine.searchDistance, count: 24 }) || []
+        const positions = all
+          .filter((p) => Math.abs(p.y - startY) <= cfg.mine.yBand)
+          .sort((a, b) => a.distanceTo(botPos) - b.distanceTo(botPos))
+          .slice(0, 4)
+        if (positions.length === 0) {
+          catSay(`Мурр, ${label} рядом не вижу... Отведи меня туда, где есть!`)
           break
         }
         let progress = false
@@ -389,16 +447,18 @@ function makeBorya (cfg, version, endAt) {
           const block = bot.blockAt(pos)
           if (!block || !matcher(block)) continue
           try {
-            await Promise.race([
+            await withTimeout(
               new Promise((resolve, reject) => bot.tool.equipForBlock(block, {}, (err) => err ? reject(err) : resolve())),
-              sleep(8000)
-            ])
-          } catch (e) { /* без инструмента тоже попробуем */ }
+              5000
+            ).catch(() => { /* без инструмента тоже попробуем */ })
+          } catch (e) { /* не смог взять инструмент */ }
           try {
-            await Promise.race([
-              bot.collectBlock.collect(block, { ignoreNoPath: true }),
-              sleep(25000) // не зависаем на одном блоке
-            ])
+            // БЕЗ ignoreNoPath: недостижимый блок отпадает СРАЗУ, а не висит
+            await withTimeout(
+              bot.collectBlock.collect(block),
+              12000, // быстро проваливаемся, если что-то не так
+              () => { try { bot.collectBlock.cancelTask() } catch (e) {} }
+            )
             progress = true
             fails = 0
             done++
@@ -406,10 +466,10 @@ function makeBorya (cfg, version, endAt) {
           } catch (e) {
             fails++
             console.log(`[${cfg.name}] не смог сломать ${block.name}: ${e.message}`)
-            if (fails >= 3) break // что-то мешает - не крутимся вечно
+            if (fails >= 2) break // что-то мешает - не крутимся
           }
         }
-        if (!progress || fails >= 3) break
+        if (!progress || fails >= 2) break
       }
       state.busy = false
       await autoEquipBest()
@@ -539,12 +599,19 @@ function makeBorya (cfg, version, endAt) {
       }
 
       // 2) ответ на "сколько добыть?"
-      if (state.pendingMine && from === state.pendingMine.asker && Date.now() < state.pendingMine.until && /\d/.test(msg)) {
-        const n = parseCount(msg, cfg.mine.maxTotal)
-        const kind = state.pendingMine.kind
-        state.pendingMine = null
-        if (n) mineBatch(kind, n).catch((e) => console.log(`[${cfg.name}] ошибка добычи: ${e.message}`))
-        return
+      if (state.pendingMine && from === state.pendingMine.asker && Date.now() < state.pendingMine.until) {
+        if (/\d/.test(msg)) {
+          const n = parseCount(msg, cfg.mine.maxTotal)
+          const kind = state.pendingMine.kind
+          state.pendingMine = null
+          if (n) mineBatch(kind, n).catch((e) => console.log(`[${cfg.name}] ошибка добычи: ${e.message}`))
+          return
+        }
+        // не число и не команда - мягко напоминаем
+        if (!/(хватит|стоп|стой|прекрати|дай|принеси|отдай|за\s+мной|ко\s+мне|вернись|что\s+у\s+тебя|инвартарь|инвентарь)/u.test(msg)) {
+          catSay(`Мяу, мне нужно ЧИСЛО - сколько добыть? Напиши циферками!`)
+          return
+        }
       }
 
       // 3) хозяин зовёт - идти к нему (всегда!)
