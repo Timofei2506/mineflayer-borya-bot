@@ -100,8 +100,17 @@ function withTimeout (p, ms, onTimeout) {
 }
 
 function makeBorya (cfg, version, endAt) {
+  let lastBot = null
   function spawnBot () {
     if (Date.now() > endAt) return
+
+    // СТАРОГО бота убиваем ДО нового входа - иначе двойной вход ("logged in from another location")
+    if (lastBot) {
+      try { lastBot.removeAllListeners() } catch (e) {}
+      try { lastBot.quit('reconnect') } catch (e) {}
+      try { if (lastBot._client) lastBot._client.end() } catch (e) {}
+      lastBot = null
+    }
 
     const bot = mineflayer.createBot({
       host: cfg.host,
@@ -111,6 +120,7 @@ function makeBorya (cfg, version, endAt) {
       auth: 'offline',
       hideErrors: true
     })
+    lastBot = bot
 
     // ===== Совместимость с современными серверами (1.20.3+ / 26.x) =====
     try {
