@@ -21,6 +21,8 @@ module.exports = {
 
   runMinutes: parseInt(process.env.RUN_MINUTES || '240', 10),
 
+  groqKey: process.env.GROQ_API_KEY || '', // секрет GitHub - НЕ хранить в коде!
+
   mine: {
     searchDistance: 24,   // недалеко - не убегать в пещеры
     yBand: 5,             // добывать только рядом по высоте (не нырять вниз)

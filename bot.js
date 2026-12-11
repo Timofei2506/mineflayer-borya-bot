@@ -227,6 +227,34 @@ function makeBorya (cfg, version, endAt) {
     setInterval(memSave, 60000)
     const lastChatAt = {} // анти-спам по игрокам
 
+    // ---------- ИИ (Groq, опционально) ----------
+    console.log(`[${cfg.name}] groq: ${cfg.groqKey ? 'ключ найден' : 'КЛЮЧ НЕ НАЙДЕН - отвечаю заготовками'}`)
+    const groqCall = async (messages, maxTokens = 400) => {
+      if (!cfg.groqKey) return null
+      for (const model of ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b']) {
+        try {
+          const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.groqKey}` },
+            body: JSON.stringify({ model, messages, max_tokens: maxTokens, temperature: 0.85 })
+          })
+          if (!res.ok) continue
+          const data = await res.json()
+          const text = data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content
+          if (text && text.trim()) return text.trim()
+        } catch (e) { /* пробуем следующую модель */ }
+      }
+      return null
+    }
+
+    const groqAnswer = async (question, asker) => {
+      const sys = 'Ты - Боря, дружелюбный кот-компаньон в Minecraft (ник xiaomihai) на сервере выживания. Хозяин - Тимофей (EHOT_EHOTbI4); также общаешься с Рэгзэном и Данькой. Ты кот: мурлычешь, шутишь, иногда мяукаешь, весёлый, добрый и дерзкий. Умеешь отвечать ВООБЩЕ НА ВСЁ: любые вопросы, шутки, помощь по игре, идеи для стройки, поддержка, болтовня. Отвечай ПО-РУССКИ, коротко (одно-два предложения, до 160 символов). Без мата.'
+      return groqCall([
+        { role: 'system', content: sys },
+        { role: 'user', content: `${asker}: ${question}` }
+      ], 400)
+    }
+
     const catSay = (msg) => { try { bot.chat(`[Боря] ${msg}`) } catch (e) {} }
     const MEOWS = [
       'Мяу~ Кто-то сказал "рыба"?.. Нет? Ладно.',
@@ -767,17 +795,26 @@ function makeBorya (cfg, version, endAt) {
         return
       }
 
-      // 10) приветствие (любому!)
-      if (/(привет|здравствуй|здоров|хай|мяу|котик|боря|боренька|борька)/u.test(msg) && !mineMatch) {
-        const replies = [
-          'Мяу-мяу! *трётся о ногу*',
-          'Мурр! Приветик! *мурлычет*',
-          '*выгибает спину* Мяу!',
-          'Привет-привет! Есть рыбка? Нет? Ну ладно, мяу...',
-          '*играет с лапкой* Мяу-мяу!'
-        ]
-        const reply = replies[Math.floor(Math.random() * replies.length)]
-        catSay(`${reply} ${isOwner ? 'Хозяин, это ты! *машет хвостом*' : ''}`)
+      // 10) ИИ (Groq): Боря отвечает ВООБЩЕ НА ВСЁ, что ему адресовано (и на любую болтовню своих)
+      const addressed = /(боря|боренька|борька|котик|мяу|мурр|кот[еио]?\b)/u.test(msg)
+      if (!state.sleeping && (addressed || isKnown)) {
+        const now2 = Date.now()
+        if (now2 - (lastChatAt.ai || 0) < 2500) return // анти-спам ИИ
+        lastChatAt.ai = now2
+        groqAnswer(message, username).then((answer) => {
+          if (answer) {
+            catSay(answer.replace(/\s+/g, ' ').slice(0, 190))
+            return
+          }
+          // ИИ молчит (нет ключа/ошибки) - кот не молчит никогда!
+          const canned = [
+            'Мяу? *наклоняет голову*',
+            'Мурр... Я кот, я задумался. Ещё разок?',
+            '*играет с хвостом* Мяу-мяу!',
+            'Мяу! Но я почти понял! Повтори ещё разок?'
+          ]
+          catSay(canned[Math.floor(Math.random() * canned.length)])
+        }).catch(() => { /* молча */ })
         return
       }
 
