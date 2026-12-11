@@ -28,5 +28,5 @@ jobs:
         run: node index.js
         env:
           RUN_MINUTES: '170'
-          MC_HOST: myserverr.aternos.me
-          MC_PORT: '13302'
+          MC_HOST: mc.mfiserli.de5.net
+          MC_PORT: '42731'

@@ -9,6 +9,7 @@ const mineflayer = require('mineflayer')
 const { pathfinder, Movements, goals } = require('mineflayer-pathfinder')
 const toolPlugin = require('mineflayer-tool').plugin
 const collectBlockPlugin = require('mineflayer-collectblock').plugin
+const memory = require('./memory')
 
 const STONE_SET = new Set(['stone', 'deepslate', 'granite', 'diorite', 'andesite', 'tuff', 'cobblestone', 'cobbled_deepslate'])
 const DIRT_SET = new Set(['dirt', 'coarse_dirt', 'rooted_dirt', 'podzol', 'mycelium', 'grass_block', 'mud'])
@@ -198,10 +199,33 @@ function makeBorya (cfg, version, endAt) {
       follow: 'owner',          // 'owner' | 'friend' | null
       busy: false,              // идёт добыча
       mineStop: false,
+      sleeping: false,          // режим сна
+      mode: 'FOLLOWING',        // FOLLOWING | IDLE | WORKING | RETURNING | SLEEPING
       pendingMine: null,        // { kind, asker, until }
       pendingPermit: null,      // { until }
       lastAttack: 0
     }
+
+    // ---------- память (JSON, data/memory.json) ----------
+    const mem = memory.load()
+    mem.counters.starts = (mem.counters.starts || 0) + 1
+    memory.noteEvent(mem, 'старт')
+    const memSave = () => {
+      try {
+        const op = findPlayer(cfg.owner)
+        if (op) {
+          mem.owner = { name: cfg.owner, uuid: op.uuid || mem.owner.uuid || null }
+          if (op.entity && op.entity.position) {
+            const p = op.entity.position
+            mem.lastOwnerPos = { x: Math.round(p.x), y: Math.round(p.y), z: Math.round(p.z) }
+          }
+        }
+        mem.lastState = state.mode
+      } catch (e) { /* память не критична */ }
+      memory.save(mem)
+    }
+    setInterval(memSave, 60000)
+    const lastChatAt = {} // анти-спам по игрокам
 
     const catSay = (msg) => { try { bot.chat(`[Боря] ${msg}`) } catch (e) {} }
     const MEOWS = [
@@ -306,12 +330,14 @@ function makeBorya (cfg, version, endAt) {
     const followLoop = setInterval(() => {
       if (Date.now() > endAt) return
       if (!bot.entity || state.busy) return
+      if (state.sleeping) { state.mode = 'SLEEPING'; return } // спит - не двигается
       const target = state.follow === 'friend' ? findPlayer(cfg.friend) : findPlayer(cfg.owner)
       const te = target && target.entity ? target.entity : null
-      if (!te || !te.position) return
+      if (!te || !te.position) { state.mode = 'IDLE'; return }
       const pos = bot.entity.position
       const d = pos.distanceTo(te.position)
       if (d > cfg.follow.distance + 0.6) {
+        state.mode = d > 15 ? 'RETURNING' : 'FOLLOWING'
         bot.pathfinder.movements.canDig = false // не рвать землю при ходьбе
         moveTo('follow', te.position, cfg.follow.distance)
         // анти-зависание: долго стоим на месте - прыгаем и перестраиваем путь
@@ -593,6 +619,14 @@ function makeBorya (cfg, version, endAt) {
       const isKnown = isOwner || isFriend || cfg.known.some((n) => n.toLowerCase() === from)
       const msg = message.toLowerCase().trim()
 
+      // анти-спам: не чаще одной команды в 1.2 секунды (ответы на вопросы Бори - без лимита)
+      const nowMs = Date.now()
+      if (!state.pendingMine && !state.pendingPermit) {
+        if (lastChatAt[from] && nowMs - lastChatAt[from] < 1200) return
+        lastChatAt[from] = nowMs
+      }
+      mem.counters.chats = (mem.counters.chats || 0) + 1
+
       // 1) хозяин отвечает на разрешение
       if (state.pendingPermit && isOwner && Date.now() < state.pendingPermit.until) {
         if (/(можно|да|пусть|ага|угу|конечно)/u.test(msg)) {
@@ -688,6 +722,48 @@ function makeBorya (cfg, version, endAt) {
           const label = KIND_LABEL[kind] || kind
           catSay(`Мяу! Сколько ${label} добыть? Напиши число (максимум ${cfg.mine.maxTotal} - это 2 стака!)`)
         }
+        return
+      }
+
+      // 9а) помощь - список команд
+      if (isKnown && /(помощь|помоги\s+разобраться|help|команды|что\s+ты\s+умеешь|умеешь)/u.test(msg)) {
+        catSay('Мяу! Команды: "иди ко мне", "за мной", "стой/стоп", "добудь дерево 32", "дай ресы", "инвентарь", "статус", "спи", "проснись". *машет хвостом*')
+        return
+      }
+
+      // 9б) статус / где я / как дела
+      if (isKnown && /(статус|ты\s+где|где\s+ты|как\s+дела|как\s+ты|что\s+с\s+тобой)/u.test(msg)) {
+        const p = bot.entity && bot.entity.position
+        const hp = bot.health != null ? Math.round(bot.health) : '?'
+        const food = bot.food != null ? bot.food : '?'
+        const mode = state.sleeping ? 'сплю' : (state.busy ? 'работаю' : (state.follow ? 'иду за хозяином' : 'сижу на месте'))
+        const dist = (p && mem.lastOwnerPos) ? Math.round(Math.hypot(p.x - mem.lastOwnerPos.x, p.z - mem.lastOwnerPos.z)) : null
+        catSay(`Мяу! ${mode}. Здоровье ${hp}, еда ${food}. ${p ? `Я на ${Math.round(p.x)}, ${Math.round(p.y)}, ${Math.round(p.z)}` : ''}${dist != null ? ` (до хозяина ${dist} блоков)` : ''}. Мурр!`)
+        return
+      }
+
+      // 9в) сон (только хозяин)
+      if (isOwner && /(спи|усн[ие]|засыпай|отдыхай|поспи|сон\b|sleep)/u.test(msg)) {
+        state.sleeping = true
+        state.mode = 'SLEEPING'
+        state.mineStop = true
+        state.pendingMine = null
+        state.follow = null
+        try { bot.pathfinder.setGoal(null) } catch (e) {}
+        memory.noteEvent(mem, 'сон по команде хозяина')
+        memSave()
+        catSay('Мяу... *зевает* Спокойной ночи! Разбуди словом "проснись".')
+        return
+      }
+
+      // 9г) пробуждение (только хозяин)
+      if (isOwner && /(проснись|вставай|просыпайся|активируйся|wake)/u.test(msg)) {
+        state.sleeping = false
+        state.mode = 'FOLLOWING'
+        state.follow = 'owner'
+        memory.noteEvent(mem, 'пробуждение по команде хозяина')
+        memSave()
+        catSay('Мяу-мяу! Проснулся! *потягивается* Готов к делам!')
         return
       }
 

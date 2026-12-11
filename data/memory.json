@@ -1,0 +1,20 @@
+{
+  "owner": {
+    "name": null,
+    "uuid": null
+  },
+  "prefs": {},
+  "lastState": null,
+  "lastOwnerPos": null,
+  "events": [
+    {
+      "t": 1796980127546,
+      "text": "тест"
+    }
+  ],
+  "counters": {
+    "chats": 0,
+    "mines": 0,
+    "starts": 1
+  }
+}

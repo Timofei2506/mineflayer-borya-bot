@@ -1,7 +1,7 @@
 // Боря (xiaomihai) - кот-помощник для сервера кента
 
-const host = process.env.MC_HOST || 'myserverr.aternos.me'
-const port = parseInt(process.env.MC_PORT || '13302', 10)
+const host = process.env.MC_HOST || 'mc.mfiserli.de5.net'
+const port = parseInt(process.env.MC_PORT || '42731', 10) // порт из SRV-записи сервера
 
 const OWNER = 'EHOT_EHOTbI4'        // Тимофей - хозяин Бори
 const FRIEND = 'EHOTbI4_03rus'      // Рэгзэн - может забрать кота с разрешения хозяина
